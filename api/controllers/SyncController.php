@@ -571,6 +571,9 @@ class SyncController {
         foreach ($stmtTourns->fetchAll() as $tr) {
             $decoded = json_decode($tr['tournament_payload'] ?? '{}', true);
             if (is_array($decoded) && !empty($decoded['id'])) {
+                if (empty($decoded['creatorId'])) {
+                    $decoded['creatorId'] = $tr['owner_uid'];
+                }
                 $tournamentsOut[] = $decoded;
             }
         }
