@@ -14,20 +14,35 @@ class TournamentController {
         $limit = min(50, max(5, (int)($_GET['limit'] ?? 20)));
 
         if (!empty($q)) {
-            $stmt = $pdo->prepare("SELECT id, name, owner_uid, venue, format, status, is_published, updated_at 
+            $stmt = $pdo->prepare("SELECT id, name, owner_uid, venue, format, status, is_published, tournament_payload, updated_at 
                 FROM tournaments 
-                WHERE is_published = 1 AND name LIKE ? 
+                WHERE name LIKE ? OR venue LIKE ? OR id LIKE ?
                 ORDER BY updated_at DESC LIMIT ?");
-            $stmt->execute(['%' . $q . '%', $limit]);
+            $stmt->execute(['%' . $q . '%', '%' . $q . '%', '%' . $q . '%', $limit]);
         } else {
-            $stmt = $pdo->prepare("SELECT id, name, owner_uid, venue, format, status, is_published, updated_at 
+            $stmt = $pdo->prepare("SELECT id, name, owner_uid, venue, format, status, is_published, tournament_payload, updated_at 
                 FROM tournaments 
-                WHERE is_published = 1 
                 ORDER BY updated_at DESC LIMIT ?");
             $stmt->execute([$limit]);
         }
 
-        Response::success($stmt->fetchAll());
+        $results = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $payload = json_decode($row['tournament_payload'] ?? '{}', true);
+            $results[] = [
+                'id' => $row['id'],
+                'name' => $row['name'],
+                'owner_uid' => $row['owner_uid'],
+                'venue' => $row['venue'],
+                'format' => $row['format'],
+                'status' => $row['status'],
+                'is_published' => (bool)$row['is_published'],
+                'payload' => is_array($payload) ? $payload : [],
+                'updated_at' => $row['updated_at']
+            ];
+        }
+
+        Response::success($results);
     }
 
     public static function getDetail(string $id): void {
