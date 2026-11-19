@@ -61,7 +61,7 @@ class MatchController {
         ];
     }
 
-    private static function fetchTeamWithSquad(PDO $pdo, string $teamId, string $fallbackName): array {
+    private static function fetchTeamWithSquad(PDO $pdo, string $teamId, string $fallbackName, bool $includePhotos = true): array {
         $stmtT = $pdo->prepare("SELECT * FROM teams WHERE id = ? LIMIT 1");
         $stmtT->execute([$teamId]);
         $tRow = $stmtT->fetch();
@@ -69,11 +69,16 @@ class MatchController {
         if ($tRow && !empty($tRow['team_payload'])) {
             $decoded = json_decode($tRow['team_payload'], true);
             if (is_array($decoded) && !empty($decoded['id'])) {
+                if (!$includePhotos && !empty($decoded['players']) && is_array($decoded['players'])) {
+                    foreach ($decoded['players'] as &$pl) {
+                        unset($pl['photoBase64'], $pl['photo_base64']);
+                    }
+                }
                 return $decoded;
             }
         }
 
-        $stmtTP = $pdo->prepare("SELECT p.*, tp.jersey_no as tp_jersey, tp.role as tp_role, tp.is_captain, tp.is_vice_captain, tp.is_keeper
+        $stmtTP = $pdo->prepare("SELECT p.id, p.name, p.jersey_number, p.role, p.batting_style, p.bowling_style, p.user_code, p.is_verified, p.city" . ($includePhotos ? ", p.photo_base64" : "") . ", tp.jersey_no as tp_jersey, tp.role as tp_role, tp.is_captain, tp.is_vice_captain, tp.is_keeper
             FROM team_players tp
             JOIN players p ON tp.player_id = p.id
             WHERE tp.team_id = ?");
@@ -90,7 +95,7 @@ class MatchController {
                 'isCaptain' => (bool)$sp['is_captain'],
                 'isViceCaptain' => (bool)$sp['is_vice_captain'],
                 'isKeeper' => (bool)$sp['is_keeper'],
-                'photoBase64' => $sp['photo_base64'] ?? '',
+                'photoBase64' => $includePhotos ? ($sp['photo_base64'] ?? '') : '',
                 'isVerified' => (bool)$sp['is_verified'],
                 'userCode' => $sp['user_code'],
                 'city' => $sp['city'] ?? '',
@@ -168,8 +173,8 @@ class MatchController {
 
         // Attach team & squad records so spectators see real team and player names
         $teams = [
-            self::fetchTeamWithSquad($pdo, (string)$match['team_a_id'], (string)$match['team_a_name']),
-            self::fetchTeamWithSquad($pdo, (string)$match['team_b_id'], (string)$match['team_b_name']),
+            self::fetchTeamWithSquad($pdo, (string)$match['team_a_id'], (string)$match['team_a_name'], false),
+            self::fetchTeamWithSquad($pdo, (string)$match['team_b_id'], (string)$match['team_b_name'], false),
         ];
 
         // Check if viewing user is the creator
@@ -414,6 +419,10 @@ class MatchController {
         }
         $serverRevision = (int)($payload['revision'] ?? $serverEventsCount);
 
+        // Always synchronize top-level status and result text into payload so client never gets desynced
+        $payload['status'] = $match['status'];
+        $payload['resultText'] = $match['result_text'] ?? ($payload['resultText'] ?? '');
+
         // Check delta: if client has latest revision and events, avoid large payload
         if ($clientEvents >= 0 && $clientRevision > 0) {
             if ($serverEventsCount <= $clientEvents && $serverRevision <= $clientRevision && ($since <= 0 || $serverEpoch <= $since)) {
@@ -438,8 +447,8 @@ class MatchController {
         }
 
         $teams = [
-            self::fetchTeamWithSquad($pdo, (string)$match['team_a_id'], (string)$match['team_a_name']),
-            self::fetchTeamWithSquad($pdo, (string)$match['team_b_id'], (string)$match['team_b_name']),
+            self::fetchTeamWithSquad($pdo, (string)$match['team_a_id'], (string)$match['team_a_name'], false),
+            self::fetchTeamWithSquad($pdo, (string)$match['team_b_id'], (string)$match['team_b_name'], false),
         ];
 
         Response::success([
