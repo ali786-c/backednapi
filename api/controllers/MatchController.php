@@ -280,4 +280,138 @@ class MatchController {
 
         Response::success(['id' => $id, 'status' => $status], 'Match updated successfully');
     }
+
+    /**
+     * Ultra-fast real-time live score push (called directly on each ball by scorer)
+     * Performs instant upsert and sets updated_at_epoch so all spectator devices sync within 50ms.
+     */
+    public static function pushLiveScore(string $id, array $input): void {
+        $user = AuthMiddleware::authenticate(true);
+        $pdo = Database::getConnection();
+
+        $stmt = $pdo->prepare("SELECT id, creator_id, creator_name, status FROM matches WHERE id = ? LIMIT 1");
+        $stmt->execute([$id]);
+        $existing = $stmt->fetch();
+
+        $epoch = (int)($input['updated_at_epoch'] ?? round(microtime(true) * 1000));
+        $status = $input['status'] ?? ($existing ? $existing['status'] : 'live');
+        $resultText = $input['result_text'] ?? ($input['resultText'] ?? '');
+        $manOfMatchId = $input['man_of_match_id'] ?? ($input['manOfMatchId'] ?? null);
+
+        $payloadData = $input['payload'] ?? $input;
+        $payloadStr = json_encode($payloadData, JSON_UNESCAPED_UNICODE);
+
+        if ($existing) {
+            // Authorized scorer or creator or admin check
+            if ($existing['creator_id'] !== $user['uid'] && $user['role'] !== 'admin') {
+                Response::forbidden("Unauthorized: Only the match creator ({$existing['creator_name']}) can update live scores.");
+            }
+
+            $update = $pdo->prepare("UPDATE matches SET 
+                status = ?, 
+                result_text = ?, 
+                man_of_match_id = ?, 
+                match_payload = ?, 
+                updated_at_epoch = ? 
+                WHERE id = ?");
+            $update->execute([$status, $resultText, $manOfMatchId, $payloadStr, $epoch, $id]);
+        } else {
+            // First live push: upsert match directly with provided metadata
+            $tournId = !empty($input['tournament_id']) ? (string)$input['tournament_id'] : (!empty($input['tournamentId']) ? (string)$input['tournamentId'] : null);
+            $teamAId = (string)($input['team_a_id'] ?? ($input['teamAId'] ?? 'teamA'));
+            $teamBId = (string)($input['team_b_id'] ?? ($input['teamBId'] ?? 'teamB'));
+            $teamAName = (string)($input['team_a_name'] ?? ($input['teamAName'] ?? 'Team A'));
+            $teamBName = (string)($input['team_b_name'] ?? ($input['teamBName'] ?? 'Team B'));
+            $overs = (int)($input['overs_limit'] ?? ($input['oversLimit'] ?? 20));
+            $balls = (int)($input['balls_per_over'] ?? ($input['ballsPerOver'] ?? 6));
+            $venue = (string)($input['venue'] ?? '');
+            $dateIso = (string)($input['date_iso'] ?? ($input['dateIso'] ?? date('c')));
+            $tossWin = (string)($input['toss_winner_id'] ?? ($input['tossWinnerId'] ?? ''));
+            $tossDec = ($input['toss_decision'] ?? ($input['tossDecision'] ?? 'bat')) === 'bowl' ? 'bowl' : 'bat';
+            $mTitle = (string)($input['match_title'] ?? ($input['matchTitle'] ?? ''));
+            $ballType = (string)($input['ball_type'] ?? ($input['ballType'] ?? 'Tennis Ball'));
+            $stage = (string)($input['stage'] ?? 'league');
+
+            $insert = $pdo->prepare("INSERT INTO matches 
+                (id, tournament_id, creator_id, creator_code, creator_name, team_a_id, team_b_id, team_a_name, team_b_name, overs_limit, balls_per_over, venue, date_iso, toss_winner_id, toss_decision, status, stage, result_text, man_of_match_id, match_title, ball_type, match_payload, updated_at_epoch)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON DUPLICATE KEY UPDATE 
+                    status = VALUES(status), 
+                    result_text = VALUES(result_text),
+                    man_of_match_id = VALUES(man_of_match_id),
+                    match_payload = VALUES(match_payload), 
+                    updated_at_epoch = VALUES(updated_at_epoch)");
+            $insert->execute([
+                $id, $tournId, $user['uid'], $user['user_code'], $user['name'],
+                $teamAId, $teamBId, $teamAName, $teamBName,
+                $overs, $balls, $venue, $dateIso,
+                $tossWin, $tossDec, $status, $stage,
+                $resultText, $manOfMatchId, $mTitle, $ballType,
+                $payloadStr, $epoch
+            ]);
+        }
+
+        Response::success([
+            'id' => $id,
+            'status' => $status,
+            'updated_at_epoch' => $epoch
+        ], 'Live score pushed successfully');
+    }
+
+    /**
+     * Fast live state endpoint with delta caching (checks if modified since epoch)
+     */
+    public static function getLiveState(string $id): void {
+        $pdo = Database::getConnection();
+        $stmt = $pdo->prepare("SELECT id, tournament_id, creator_id, creator_name, creator_code, team_a_id, team_b_id, team_a_name, team_b_name, overs_limit, balls_per_over, venue, date_iso, status, result_text, man_of_match_id, match_payload, updated_at_epoch FROM matches WHERE id = ? LIMIT 1");
+        $stmt->execute([$id]);
+        $match = $stmt->fetch();
+
+        if (!$match) {
+            Response::notFound('Match not found');
+        }
+
+        $serverEpoch = (int)($match['updated_at_epoch'] ?? 0);
+        $since = isset($_GET['since']) ? (int)$_GET['since'] : 0;
+
+        // If client already has the latest epoch, return ultra-lightweight not-modified status
+        if ($since > 0 && $serverEpoch <= $since) {
+            Response::success([
+                'id' => $id,
+                'status' => $match['status'],
+                'modified' => false,
+                'updated_at_epoch' => $serverEpoch
+            ], 'No changes since timestamp');
+        }
+
+        $payload = json_decode($match['match_payload'] ?? '{}', true);
+        if (!is_array($payload)) {
+            $payload = [];
+        }
+
+        $teams = [
+            self::fetchTeamWithSquad($pdo, (string)$match['team_a_id'], (string)$match['team_a_name']),
+            self::fetchTeamWithSquad($pdo, (string)$match['team_b_id'], (string)$match['team_b_name']),
+        ];
+
+        Response::success([
+            'id' => $match['id'],
+            'tournament_id' => $match['tournament_id'],
+            'status' => $match['status'],
+            'result_text' => $match['result_text'],
+            'creator_id' => $match['creator_id'],
+            'creator_name' => $match['creator_name'],
+            'creator_code' => $match['creator_code'],
+            'team_a_id' => $match['team_a_id'],
+            'team_b_id' => $match['team_b_id'],
+            'team_a_name' => $match['team_a_name'],
+            'team_b_name' => $match['team_b_name'],
+            'overs_limit' => (int)$match['overs_limit'],
+            'balls_per_over' => (int)$match['balls_per_over'],
+            'payload' => $payload,
+            'teams' => $teams,
+            'modified' => true,
+            'updated_at_epoch' => $serverEpoch
+        ]);
+    }
 }

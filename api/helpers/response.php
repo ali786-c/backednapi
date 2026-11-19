@@ -12,6 +12,7 @@ class Response {
     public static function success($data = null, string $message = 'Operation successful', int $statusCode = 200): void {
         self::json([
             'status' => 'success',
+            'success' => true,
             'message' => $message,
             'data' => $data
         ], $statusCode);
@@ -20,6 +21,7 @@ class Response {
     public static function error(string $message, int $statusCode = 400, $errors = null): void {
         $payload = [
             'status' => 'error',
+            'success' => false,
             'message' => $message
         ];
         if ($errors !== null) {

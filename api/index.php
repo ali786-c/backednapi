@@ -86,6 +86,10 @@ try {
         MatchController::listLive();
     } elseif ($route === '/matches' && $method === 'GET') {
         MatchController::listAll();
+    } elseif (preg_match('#^/matches/([a-zA-Z0-9_\-]+)/live-push$#', $route, $m) && $method === 'POST') {
+        MatchController::pushLiveScore($m[1], $input);
+    } elseif (preg_match('#^/matches/([a-zA-Z0-9_\-]+)/live-state$#', $route, $m) && $method === 'GET') {
+        MatchController::getLiveState($m[1]);
     } elseif (preg_match('#^/matches/([a-zA-Z0-9_\-]+)$#', $route, $m) && $method === 'GET') {
         MatchController::getDetail($m[1]);
     } elseif ($route === '/matches' && $method === 'POST') {
