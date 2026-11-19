@@ -19,13 +19,13 @@ class MatchController {
         if (!empty($payload['innings']) && is_array($payload['innings'])) {
             foreach ($payload['innings'] as $inn) {
                 if (!is_array($inn)) continue;
-                $runs = (int)($inn['totalRuns'] ?? 0);
+                $runs = (int)($inn['totalRuns'] ?? $inn['total_runs'] ?? 0);
                 $wkts = (int)($inn['wickets'] ?? 0);
-                $legalBalls = (int)($inn['legalBalls'] ?? 0);
+                $legalBalls = (int)($inn['legalBalls'] ?? $inn['legal_balls'] ?? 0);
                 $oversText = intdiv($legalBalls, $ballsPerOver) . '.' . ($legalBalls % $ballsPerOver);
                 $crr = $legalBalls > 0 ? round(($runs * $ballsPerOver) / $legalBalls, 2) : 0.0;
                 $inningsSummary[] = [
-                    'batting_team_id' => (string)($inn['battingTeamId'] ?? ''),
+                    'batting_team_id' => (string)($inn['battingTeamId'] ?? $inn['batting_team_id'] ?? ''),
                     'total_runs' => $runs,
                     'wickets' => $wkts,
                     'legal_balls' => $legalBalls,
