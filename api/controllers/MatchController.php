@@ -325,6 +325,9 @@ class MatchController {
             $revision = max($prevRev + 1, $eventsCount);
         }
         $payloadData['revision'] = $revision;
+        $payloadData['status'] = $status;
+        $payloadData['resultText'] = $resultText;
+        $payloadData['updatedAtEpoch'] = $epoch;
         $payloadStr = json_encode($payloadData, JSON_UNESCAPED_UNICODE);
 
         if ($existing) {
