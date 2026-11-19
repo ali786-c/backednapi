@@ -282,14 +282,14 @@ class MatchController {
     }
 
     /**
-     * Ultra-fast real-time live score push (called directly on each ball by scorer)
+     * Ultra-fast real-time live score push (called directly on each ball by scorer or offline flush queue)
      * Performs instant upsert and sets updated_at_epoch so all spectator devices sync within 50ms.
      */
     public static function pushLiveScore(string $id, array $input): void {
         $user = AuthMiddleware::authenticate(true);
         $pdo = Database::getConnection();
 
-        $stmt = $pdo->prepare("SELECT id, creator_id, creator_name, status FROM matches WHERE id = ? LIMIT 1");
+        $stmt = $pdo->prepare("SELECT id, creator_id, creator_name, status, match_payload FROM matches WHERE id = ? LIMIT 1");
         $stmt->execute([$id]);
         $existing = $stmt->fetch();
 
@@ -299,6 +299,27 @@ class MatchController {
         $manOfMatchId = $input['man_of_match_id'] ?? ($input['manOfMatchId'] ?? null);
 
         $payloadData = $input['payload'] ?? $input;
+        if (!is_array($payloadData)) {
+            $payloadData = [];
+        }
+
+        // Count total events for deterministic versioning
+        $eventsCount = 0;
+        if (!empty($payloadData['innings']) && is_array($payloadData['innings'])) {
+            foreach ($payloadData['innings'] as $inn) {
+                if (!empty($inn['events']) && is_array($inn['events'])) {
+                    $eventsCount += count($inn['events']);
+                }
+            }
+        }
+
+        $revision = (int)($input['revision'] ?? ($payloadData['revision'] ?? 0));
+        if ($revision <= 0) {
+            $prevPayload = json_decode($existing['match_payload'] ?? '{}', true);
+            $prevRev = is_array($prevPayload) ? (int)($prevPayload['revision'] ?? 0) : 0;
+            $revision = max($prevRev + 1, $eventsCount);
+        }
+        $payloadData['revision'] = $revision;
         $payloadStr = json_encode($payloadData, JSON_UNESCAPED_UNICODE);
 
         if ($existing) {
@@ -354,12 +375,14 @@ class MatchController {
         Response::success([
             'id' => $id,
             'status' => $status,
+            'revision' => $revision,
+            'events_count' => $eventsCount,
             'updated_at_epoch' => $epoch
         ], 'Live score pushed successfully');
     }
 
     /**
-     * Fast live state endpoint with delta caching (checks if modified since epoch)
+     * Fast live state endpoint with delta caching (checks if modified since epoch or revision/events)
      */
     public static function getLiveState(string $id): void {
         $pdo = Database::getConnection();
@@ -373,20 +396,45 @@ class MatchController {
 
         $serverEpoch = (int)($match['updated_at_epoch'] ?? 0);
         $since = isset($_GET['since']) ? (int)$_GET['since'] : 0;
-
-        // If client already has the latest epoch, return ultra-lightweight not-modified status
-        if ($since > 0 && $serverEpoch <= $since) {
-            Response::success([
-                'id' => $id,
-                'status' => $match['status'],
-                'modified' => false,
-                'updated_at_epoch' => $serverEpoch
-            ], 'No changes since timestamp');
-        }
+        $clientRevision = isset($_GET['revision']) ? (int)$_GET['revision'] : 0;
+        $clientEvents = isset($_GET['events']) ? (int)$_GET['events'] : -1;
 
         $payload = json_decode($match['match_payload'] ?? '{}', true);
         if (!is_array($payload)) {
             $payload = [];
+        }
+
+        $serverEventsCount = 0;
+        if (!empty($payload['innings']) && is_array($payload['innings'])) {
+            foreach ($payload['innings'] as $inn) {
+                if (!empty($inn['events']) && is_array($inn['events'])) {
+                    $serverEventsCount += count($inn['events']);
+                }
+            }
+        }
+        $serverRevision = (int)($payload['revision'] ?? $serverEventsCount);
+
+        // Check delta: if client has latest revision and events, avoid large payload
+        if ($clientEvents >= 0 && $clientRevision > 0) {
+            if ($serverEventsCount <= $clientEvents && $serverRevision <= $clientRevision && ($since <= 0 || $serverEpoch <= $since)) {
+                Response::success([
+                    'id' => $id,
+                    'status' => $match['status'],
+                    'modified' => false,
+                    'revision' => $serverRevision,
+                    'events_count' => $serverEventsCount,
+                    'updated_at_epoch' => $serverEpoch
+                ], 'No changes');
+            }
+        } elseif ($since > 0 && $serverEpoch <= $since) {
+            Response::success([
+                'id' => $id,
+                'status' => $match['status'],
+                'modified' => false,
+                'revision' => $serverRevision,
+                'events_count' => $serverEventsCount,
+                'updated_at_epoch' => $serverEpoch
+            ], 'No changes since timestamp');
         }
 
         $teams = [
@@ -408,6 +456,8 @@ class MatchController {
             'team_b_name' => $match['team_b_name'],
             'overs_limit' => (int)$match['overs_limit'],
             'balls_per_over' => (int)$match['balls_per_over'],
+            'revision' => $serverRevision,
+            'events_count' => $serverEventsCount,
             'payload' => $payload,
             'teams' => $teams,
             'modified' => true,
