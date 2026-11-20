@@ -390,14 +390,23 @@ class MatchController {
                 Response::forbidden("Unauthorized: Only the match creator ({$existing['creator_name']}) can update live scores.");
             }
 
+            $teamAId = (string)($input['team_a_id'] ?? ($input['teamAId'] ?? ($existing['team_a_id'] ?? '')));
+            $teamBId = (string)($input['team_b_id'] ?? ($input['teamBId'] ?? ($existing['team_b_id'] ?? '')));
+            $teamAName = (string)($input['team_a_name'] ?? ($input['teamAName'] ?? ($existing['team_a_name'] ?? 'Team A')));
+            $teamBName = (string)($input['team_b_name'] ?? ($input['teamBName'] ?? ($existing['team_b_name'] ?? 'Team B')));
+
             $update = $pdo->prepare("UPDATE matches SET 
+                team_a_id = COALESCE(NULLIF(?, ''), team_a_id),
+                team_b_id = COALESCE(NULLIF(?, ''), team_b_id),
+                team_a_name = COALESCE(NULLIF(?, ''), team_a_name),
+                team_b_name = COALESCE(NULLIF(?, ''), team_b_name),
                 status = ?, 
                 result_text = ?, 
                 man_of_match_id = ?, 
                 match_payload = ?, 
                 updated_at_epoch = ? 
                 WHERE id = ?");
-            $update->execute([$status, $resultText, $manOfMatchId, $payloadStr, $epoch, $id]);
+            $update->execute([$teamAId, $teamBId, $teamAName, $teamBName, $status, $resultText, $manOfMatchId, $payloadStr, $epoch, $id]);
         } else {
             // First live push: upsert match directly with provided metadata
             $tournId = !empty($input['tournament_id']) ? (string)$input['tournament_id'] : (!empty($input['tournamentId']) ? (string)$input['tournamentId'] : null);
