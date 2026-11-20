@@ -193,8 +193,18 @@ class MatchController {
             Response::notFound('Match not found');
         }
 
-        if ($match['creator_id'] !== $user['uid'] && $user['role'] !== 'admin') {
-            Response::forbidden('Only the match creator can delete this match.');
+        $isTournamentOwner = false;
+        if (!empty($match['tournament_id'])) {
+            $stmtT = $pdo->prepare("SELECT owner_uid FROM tournaments WHERE id = ? LIMIT 1");
+            $stmtT->execute([$match['tournament_id']]);
+            $tRow = $stmtT->fetch();
+            if ($tRow && $tRow['owner_uid'] === $user['uid']) {
+                $isTournamentOwner = true;
+            }
+        }
+
+        if ($match['creator_id'] !== $user['uid'] && !$isTournamentOwner && $user['role'] !== 'admin') {
+            Response::forbidden('Only the match creator or tournament organizer can delete this match.');
         }
 
         $nowEpoch = (int)round(microtime(true) * 1000);
@@ -280,6 +290,16 @@ class MatchController {
         $payload = json_encode($input['payload'] ?? $input, JSON_UNESCAPED_UNICODE);
 
         $pdo = Database::getConnection();
+
+        // SECURITY GUARD: User cannot attach match to a tournament they do not own
+        if ($tournamentId !== null) {
+            $stmtTourn = $pdo->prepare("SELECT owner_uid FROM tournaments WHERE id = ? LIMIT 1");
+            $stmtTourn->execute([$tournamentId]);
+            $tournRow = $stmtTourn->fetch();
+            if ($tournRow && $tournRow['owner_uid'] !== $user['uid'] && $user['role'] !== 'admin') {
+                Response::forbidden("Unauthorized: You do not own tournament {$tournamentId}.");
+            }
+        }
         $stmt = $pdo->prepare("INSERT INTO matches 
             (id, tournament_id, creator_id, creator_code, creator_name, team_a_id, team_b_id, team_a_name, team_b_name, overs_limit, balls_per_over, venue, date_iso, toss_winner_id, toss_decision, status, match_title, ball_type, match_payload, updated_at_epoch)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', ?, ?, ?, ?)
@@ -410,6 +430,14 @@ class MatchController {
         } else {
             // First live push: upsert match directly with provided metadata
             $tournId = !empty($input['tournament_id']) ? (string)$input['tournament_id'] : (!empty($input['tournamentId']) ? (string)$input['tournamentId'] : null);
+            if ($tournId !== null) {
+                $stmtTourn = $pdo->prepare("SELECT owner_uid FROM tournaments WHERE id = ? LIMIT 1");
+                $stmtTourn->execute([$tournId]);
+                $tournRow = $stmtTourn->fetch();
+                if ($tournRow && $tournRow['owner_uid'] !== $user['uid'] && $user['role'] !== 'admin') {
+                    $tournId = null; // Unlink foreign tournament
+                }
+            }
             $teamAId = (string)($input['team_a_id'] ?? ($input['teamAId'] ?? 'teamA'));
             $teamBId = (string)($input['team_b_id'] ?? ($input['teamBId'] ?? 'teamB'));
             $teamAName = (string)($input['team_a_name'] ?? ($input['teamAName'] ?? 'Team A'));

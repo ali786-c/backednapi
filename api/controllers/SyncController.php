@@ -209,6 +209,36 @@ class SyncController {
                     }
 
                     $tournId = !empty($m['tournamentId']) ? (string)$m['tournamentId'] : null;
+
+                    // SECURITY GUARD: Verify user owns the tournament before attaching matches
+                    if ($tournId !== null) {
+                        $stmtCheckTourn = $pdo->prepare("SELECT owner_uid FROM tournaments WHERE id = ? LIMIT 1");
+                        $stmtCheckTourn->execute([$tournId]);
+                        $tournRow = $stmtCheckTourn->fetch();
+                        if ($tournRow) {
+                            if ($tournRow['owner_uid'] !== $user['uid'] && $user['role'] !== 'admin') {
+                                // Reject attaching match to a tournament owned by another user
+                                $tournId = null;
+                            }
+                        } else {
+                            // If tournament doesn't exist yet in DB, check if it's being created/synced in this same batch
+                            $foundInBatch = false;
+                            if (!empty($tournaments) && is_array($tournaments)) {
+                                foreach ($tournaments as $tb) {
+                                    if (is_array($tb) && ($tb['id'] ?? '') === $tournId) {
+                                        $tbOwner = $tb['ownerUid'] ?? $tb['owner_uid'] ?? $user['uid'];
+                                        if ($tbOwner === $user['uid'] || $user['role'] === 'admin') {
+                                            $foundInBatch = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!$foundInBatch && $user['role'] !== 'admin') {
+                                $tournId = null;
+                            }
+                        }
+                    }
                     $teamAId = (string)($m['teamAId'] ?? 'teamA');
                     $teamBId = (string)($m['teamBId'] ?? 'teamB');
                     $teamAName = (string)($m['teamAName'] ?? 'Team A');
@@ -446,30 +476,68 @@ class SyncController {
                     $deviceId = (string)($tb['deviceId'] ?? '');
                     if ($kind === '' || $eid === '') continue;
 
+                    // SECURITY GUARD: Verify ownership before accepting tombstone or deleting server data
+                    if ($kind === 'match') {
+                        $stmtCheck = $pdo->prepare("SELECT creator_id, tournament_id FROM matches WHERE id = ? LIMIT 1");
+                        $stmtCheck->execute([$eid]);
+                        $mRow = $stmtCheck->fetch();
+                        if ($mRow) {
+                            $isTournOwner = false;
+                            if (!empty($mRow['tournament_id'])) {
+                                $stmtT = $pdo->prepare("SELECT owner_uid FROM tournaments WHERE id = ? LIMIT 1");
+                                $stmtT->execute([$mRow['tournament_id']]);
+                                $tRow = $stmtT->fetch();
+                                if ($tRow && $tRow['owner_uid'] === $user['uid']) {
+                                    $isTournOwner = true;
+                                }
+                            }
+                            if ($mRow['creator_id'] !== $user['uid'] && !$isTournOwner && $user['role'] !== 'admin') {
+                                continue;
+                            }
+                        }
+                    } elseif ($kind === 'tournament') {
+                        $stmtCheckT = $pdo->prepare("SELECT owner_uid FROM tournaments WHERE id = ? LIMIT 1");
+                        $stmtCheckT->execute([$eid]);
+                        $tRow = $stmtCheckT->fetch();
+                        if ($tRow && $tRow['owner_uid'] !== $user['uid'] && $user['role'] !== 'admin') {
+                            continue;
+                        }
+                    } elseif ($kind === 'team') {
+                        $stmtCheckTeam = $pdo->prepare("SELECT creator_id FROM teams WHERE id = ? LIMIT 1");
+                        $stmtCheckTeam->execute([$eid]);
+                        $teamRow = $stmtCheckTeam->fetch();
+                        if ($teamRow && $teamRow['creator_id'] !== $user['uid'] && $user['role'] !== 'admin') {
+                            continue;
+                        }
+                    }
+
                     $docId = $user['uid'] . '|' . $kind . '__' . $eid;
                     $stmtTomb->execute([$docId, $kind, $eid, $user['uid'], $deletedAt, $deviceId]);
 
                     if ($kind === 'match') {
-                        $pdo->prepare("DELETE FROM matches WHERE id = ? AND creator_id = ? AND updated_at_epoch <= ?")
-                            ->execute([$eid, $user['uid'], $deletedAt]);
+                        $pdo->prepare("DELETE FROM matches WHERE id = ? AND (creator_id = ? OR ? = 'admin' OR tournament_id IN (SELECT id FROM tournaments WHERE owner_uid = ?)) AND updated_at_epoch <= ?")
+                            ->execute([$eid, $user['uid'], $user['role'], $user['uid'], $deletedAt]);
                     } elseif ($kind === 'team') {
-                        $pdo->prepare("DELETE FROM teams WHERE id = ? AND creator_id = ? AND updated_at_epoch <= ?")
-                            ->execute([$eid, $user['uid'], $deletedAt]);
-                    } elseif ($kind === 'tournament') {
-                        // Cascade delete all matches belonging to this tournament
-                        $pdo->prepare("DELETE FROM matches WHERE tournament_id = ?")
-                            ->execute([$eid]);
-                        $pdo->prepare("DELETE FROM tournaments WHERE id = ? AND (owner_uid = ? OR ? = 'admin') AND updated_at_epoch <= ?")
+                        $pdo->prepare("DELETE FROM teams WHERE id = ? AND (creator_id = ? OR ? = 'admin') AND updated_at_epoch <= ?")
                             ->execute([$eid, $user['uid'], $user['role'], $deletedAt]);
+                    } elseif ($kind === 'tournament') {
+                        // Cascade delete only if user owns the tournament (or is admin)
+                        $stmtCheckT = $pdo->prepare("SELECT owner_uid FROM tournaments WHERE id = ? LIMIT 1");
+                        $stmtCheckT->execute([$eid]);
+                        $tRow = $stmtCheckT->fetch();
+                        if ($tRow && ($tRow['owner_uid'] === $user['uid'] || $user['role'] === 'admin')) {
+                            $pdo->prepare("DELETE FROM matches WHERE tournament_id = ?")->execute([$eid]);
+                            $pdo->prepare("DELETE FROM tournaments WHERE id = ? AND updated_at_epoch <= ?")->execute([$eid, $deletedAt]);
+                        }
                     } elseif ($kind === 'regPlayer') {
-                        $pdo->prepare("DELETE FROM reg_players WHERE id = ? AND owner_uid = ? AND updated_at_epoch <= ?")
-                            ->execute([$eid, $user['uid'], $deletedAt]);
+                        $pdo->prepare("DELETE FROM reg_players WHERE id = ? AND (owner_uid = ? OR ? = 'admin') AND updated_at_epoch <= ?")
+                            ->execute([$eid, $user['uid'], $user['role'], $deletedAt]);
                     } elseif ($kind === 'draft') {
-                        $pdo->prepare("DELETE FROM drafts WHERE id = ? AND owner_uid = ? AND updated_at_epoch <= ?")
-                            ->execute([$eid, $user['uid'], $deletedAt]);
+                        $pdo->prepare("DELETE FROM drafts WHERE id = ? AND (owner_uid = ? OR ? = 'admin') AND updated_at_epoch <= ?")
+                            ->execute([$eid, $user['uid'], $user['role'], $deletedAt]);
                     } elseif ($kind === 'manualStat') {
-                        $pdo->prepare("DELETE FROM manual_stats WHERE id = ? AND owner_uid = ? AND updated_at_epoch <= ?")
-                            ->execute([$eid, $user['uid'], $deletedAt]);
+                        $pdo->prepare("DELETE FROM manual_stats WHERE id = ? AND (owner_uid = ? OR ? = 'admin') AND updated_at_epoch <= ?")
+                            ->execute([$eid, $user['uid'], $user['role'], $deletedAt]);
                     }
                     $syncedTombstoneIds[] = "{$kind}__{$eid}";
                 }
