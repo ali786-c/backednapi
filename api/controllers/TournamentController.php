@@ -9,6 +9,7 @@ require_once __DIR__ . '/../middleware/auth.php';
 class TournamentController {
 
     public static function listPublic(): void {
+        self::purgeOrphanMatches();
         $pdo = Database::getConnection();
         $q = trim($_GET['q'] ?? '');
         $limit = min(50, max(5, (int)($_GET['limit'] ?? 20)));
@@ -93,5 +94,80 @@ class TournamentController {
         $update->execute([$isPublished, $id]);
 
         Response::success(['id' => $id, 'is_published' => (bool)$isPublished], 'Publishing status updated');
+    }
+
+    /**
+     * Permanent Cascade Deletion: Deletes tournament AND all related matches + generates tombstones.
+     */
+    public static function delete(string $id): void {
+        $user = AuthMiddleware::authenticate(true);
+        $pdo = Database::getConnection();
+
+        $stmt = $pdo->prepare("SELECT id, owner_uid, name FROM tournaments WHERE id = ? LIMIT 1");
+        $stmt->execute([$id]);
+        $tournament = $stmt->fetch();
+
+        if (!$tournament) {
+            Response::notFound('Tournament not found');
+        }
+
+        if ($tournament['owner_uid'] !== $user['uid'] && $user['role'] !== 'admin') {
+            Response::forbidden('Only the tournament owner can delete this tournament.');
+        }
+
+        $pdo->beginTransaction();
+        try {
+            // 1. Fetch all match IDs belonging to this tournament
+            $stmtMatches = $pdo->prepare("SELECT id FROM matches WHERE tournament_id = ?");
+            $stmtMatches->execute([$id]);
+            $matchIds = $stmtMatches->fetchAll(PDO::FETCH_COLUMN);
+
+            $nowEpoch = (int)round(microtime(true) * 1000);
+
+            // 2. Insert deletion tombstones for each match so client sync drops them
+            $stmtTomb = $pdo->prepare("INSERT INTO tombstones (doc_id, entity_kind, entity_id, owner_uid, deleted_at_epoch, device_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON DUPLICATE KEY UPDATE deleted_at_epoch = GREATEST(deleted_at_epoch, VALUES(deleted_at_epoch))");
+
+            foreach ($matchIds as $mid) {
+                $docId = $user['uid'] . '|match__' . $mid;
+                $stmtTomb->execute([$docId, 'match', $mid, $user['uid'], $nowEpoch, 'cascade_tournament']);
+            }
+
+            // 3. Cascade delete matches from matches table
+            $delMatches = $pdo->prepare("DELETE FROM matches WHERE tournament_id = ?");
+            $delMatches->execute([$id]);
+            $deletedMatchesCount = $delMatches->rowCount();
+
+            // 4. Insert tournament tombstone
+            $docIdT = $user['uid'] . '|tournament__' . $id;
+            $stmtTomb->execute([$docIdT, 'tournament', $id, $user['uid'], $nowEpoch, 'server']);
+
+            // 5. Delete tournament from tournaments table
+            $delT = $pdo->prepare("DELETE FROM tournaments WHERE id = ?");
+            $delT->execute([$id]);
+
+            $pdo->commit();
+
+            Response::success([
+                'id' => $id,
+                'deleted_matches_count' => $deletedMatchesCount,
+                'deleted_match_ids' => $matchIds
+            ], 'Tournament and all related matches deleted successfully');
+
+        } catch (Exception $e) {
+            $pdo->rollBack();
+            Response::error('Failed to delete tournament: ' . $e->getMessage(), 500);
+        }
+    }
+
+    /**
+     * Purges any orphan matches in MySQL whose parent tournament was deleted
+     */
+    public static function purgeOrphanMatches(): int {
+        $pdo = Database::getConnection();
+        $stmt = $pdo->prepare("DELETE FROM matches WHERE tournament_id IS NOT NULL AND tournament_id != '' AND tournament_id NOT IN (SELECT id FROM tournaments)");
+        $stmt->execute();
+        return $stmt->rowCount();
     }
 }

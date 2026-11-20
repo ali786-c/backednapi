@@ -5,6 +5,7 @@
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../helpers/response.php';
 require_once __DIR__ . '/../middleware/auth.php';
+require_once __DIR__ . '/TournamentController.php';
 
 class MatchController {
 
@@ -110,18 +111,30 @@ class MatchController {
     }
 
     public static function feed(): void {
+        TournamentController::purgeOrphanMatches();
         $pdo = Database::getConnection();
         $limit = min(30, max(5, (int)($_GET['limit'] ?? 15)));
 
-        $stmtLive = $pdo->prepare("SELECT * FROM matches WHERE status = 'live' ORDER BY updated_at_epoch DESC, updated_at DESC LIMIT ?");
+        $stmtLive = $pdo->prepare("SELECT m.* FROM matches m 
+            LEFT JOIN tournaments t ON m.tournament_id = t.id 
+            WHERE m.status = 'live' 
+            AND (m.tournament_id IS NULL OR m.tournament_id = '' OR t.id IS NOT NULL)
+            ORDER BY m.updated_at_epoch DESC, m.updated_at DESC LIMIT ?");
         $stmtLive->execute([$limit]);
         $live = array_map([self::class, 'summarizeMatchRow'], $stmtLive->fetchAll());
 
-        $stmtRecent = $pdo->prepare("SELECT * FROM matches WHERE status IN ('completed', 'noResult') ORDER BY updated_at_epoch DESC, updated_at DESC LIMIT ?");
+        $stmtRecent = $pdo->prepare("SELECT m.* FROM matches m 
+            LEFT JOIN tournaments t ON m.tournament_id = t.id 
+            WHERE m.status IN ('completed', 'noResult') 
+            AND (m.tournament_id IS NULL OR m.tournament_id = '' OR t.id IS NOT NULL)
+            ORDER BY m.updated_at_epoch DESC, m.updated_at DESC LIMIT ?");
         $stmtRecent->execute([$limit]);
         $recent = array_map([self::class, 'summarizeMatchRow'], $stmtRecent->fetchAll());
 
-        $liveCount = (int)$pdo->query("SELECT COUNT(*) FROM matches WHERE status = 'live'")->fetchColumn();
+        $liveCount = (int)$pdo->query("SELECT COUNT(*) FROM matches m 
+            LEFT JOIN tournaments t ON m.tournament_id = t.id 
+            WHERE m.status = 'live' 
+            AND (m.tournament_id IS NULL OR m.tournament_id = '' OR t.id IS NOT NULL)")->fetchColumn();
 
         Response::success([
             'live' => $live,
@@ -132,27 +145,68 @@ class MatchController {
     }
 
     public static function listLive(): void {
+        TournamentController::purgeOrphanMatches();
         $pdo = Database::getConnection();
-        $stmt = $pdo->query("SELECT * FROM matches WHERE status = 'live' ORDER BY updated_at_epoch DESC, updated_at DESC LIMIT 50");
+        $stmt = $pdo->query("SELECT m.* FROM matches m 
+            LEFT JOIN tournaments t ON m.tournament_id = t.id 
+            WHERE m.status = 'live' 
+            AND (m.tournament_id IS NULL OR m.tournament_id = '' OR t.id IS NOT NULL)
+            ORDER BY m.updated_at_epoch DESC, m.updated_at DESC LIMIT 50");
         $liveMatches = array_map([self::class, 'summarizeMatchRow'], $stmt->fetchAll());
 
         Response::success($liveMatches);
     }
 
     public static function listAll(): void {
+        TournamentController::purgeOrphanMatches();
         $pdo = Database::getConnection();
         $status = $_GET['status'] ?? null;
         $limit = min(100, max(10, (int)($_GET['limit'] ?? 30)));
 
         if ($status) {
-            $stmt = $pdo->prepare("SELECT * FROM matches WHERE status = ? ORDER BY updated_at_epoch DESC, updated_at DESC LIMIT ?");
+            $stmt = $pdo->prepare("SELECT m.* FROM matches m 
+                LEFT JOIN tournaments t ON m.tournament_id = t.id 
+                WHERE m.status = ? 
+                AND (m.tournament_id IS NULL OR m.tournament_id = '' OR t.id IS NOT NULL)
+                ORDER BY m.updated_at_epoch DESC, m.updated_at DESC LIMIT ?");
             $stmt->execute([$status, $limit]);
         } else {
-            $stmt = $pdo->prepare("SELECT * FROM matches ORDER BY updated_at_epoch DESC, updated_at DESC LIMIT ?");
+            $stmt = $pdo->prepare("SELECT m.* FROM matches m 
+                LEFT JOIN tournaments t ON m.tournament_id = t.id 
+                WHERE (m.tournament_id IS NULL OR m.tournament_id = '' OR t.id IS NOT NULL)
+                ORDER BY m.updated_at_epoch DESC, m.updated_at DESC LIMIT ?");
             $stmt->execute([$limit]);
         }
 
         Response::success(array_map([self::class, 'summarizeMatchRow'], $stmt->fetchAll()));
+    }
+
+    public static function delete(string $id): void {
+        $user = AuthMiddleware::authenticate(true);
+        $pdo = Database::getConnection();
+
+        $stmt = $pdo->prepare("SELECT id, creator_id, creator_name, tournament_id FROM matches WHERE id = ? LIMIT 1");
+        $stmt->execute([$id]);
+        $match = $stmt->fetch();
+
+        if (!$match) {
+            Response::notFound('Match not found');
+        }
+
+        if ($match['creator_id'] !== $user['uid'] && $user['role'] !== 'admin') {
+            Response::forbidden('Only the match creator can delete this match.');
+        }
+
+        $nowEpoch = (int)round(microtime(true) * 1000);
+        $stmtTomb = $pdo->prepare("INSERT INTO tombstones (doc_id, entity_kind, entity_id, owner_uid, deleted_at_epoch, device_id)
+            VALUES (?, 'match', ?, ?, ?, 'server')
+            ON DUPLICATE KEY UPDATE deleted_at_epoch = GREATEST(deleted_at_epoch, VALUES(deleted_at_epoch))");
+        $stmtTomb->execute([$user['uid'] . '|match__' . $id, $id, $user['uid'], $nowEpoch]);
+
+        $del = $pdo->prepare("DELETE FROM matches WHERE id = ?");
+        $del->execute([$id]);
+
+        Response::success(['id' => $id], 'Match deleted successfully');
     }
 
     public static function getDetail(string $id): void {

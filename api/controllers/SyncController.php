@@ -456,8 +456,11 @@ class SyncController {
                         $pdo->prepare("DELETE FROM teams WHERE id = ? AND creator_id = ? AND updated_at_epoch <= ?")
                             ->execute([$eid, $user['uid'], $deletedAt]);
                     } elseif ($kind === 'tournament') {
-                        $pdo->prepare("DELETE FROM tournaments WHERE id = ? AND owner_uid = ? AND updated_at_epoch <= ?")
-                            ->execute([$eid, $user['uid'], $deletedAt]);
+                        // Cascade delete all matches belonging to this tournament
+                        $pdo->prepare("DELETE FROM matches WHERE tournament_id = ?")
+                            ->execute([$eid]);
+                        $pdo->prepare("DELETE FROM tournaments WHERE id = ? AND (owner_uid = ? OR ? = 'admin') AND updated_at_epoch <= ?")
+                            ->execute([$eid, $user['uid'], $user['role'], $deletedAt]);
                     } elseif ($kind === 'regPlayer') {
                         $pdo->prepare("DELETE FROM reg_players WHERE id = ? AND owner_uid = ? AND updated_at_epoch <= ?")
                             ->execute([$eid, $user['uid'], $deletedAt]);

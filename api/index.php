@@ -94,6 +94,8 @@ try {
         MatchController::getDetail($m[1]);
     } elseif ($route === '/matches' && $method === 'POST') {
         MatchController::create($input);
+    } elseif (preg_match('#^/matches/([a-zA-Z0-9_\-]+)$#', $route, $m) && $method === 'DELETE') {
+        MatchController::delete($m[1]);
     } elseif (preg_match('#^/matches/([a-zA-Z0-9_\-]+)$#', $route, $m) && ($method === 'PUT' || $method === 'POST')) {
         MatchController::update($m[1], $input);
     }
@@ -101,6 +103,8 @@ try {
     // ----------------- TOURNAMENT ROUTES -----------------
     elseif ($route === '/tournaments/public' && $method === 'GET') {
         TournamentController::listPublic();
+    } elseif (preg_match('#^/tournaments/([a-zA-Z0-9_\-]+)$#', $route, $m) && $method === 'DELETE') {
+        TournamentController::delete($m[1]);
     } elseif (preg_match('#^/tournaments/([a-zA-Z0-9_\-]+)$#', $route, $m) && $method === 'GET') {
         TournamentController::getDetail($m[1]);
     } elseif ($route === '/tournaments/publish' && $method === 'POST') {
