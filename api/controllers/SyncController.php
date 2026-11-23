@@ -326,6 +326,7 @@ class SyncController {
 
             // 5. Sync Registered League Players (Registration & Draft Pool)
             if (!empty($regPlayers) && is_array($regPlayers)) {
+                $stmtCheckRP = $pdo->prepare("SELECT owner_uid, updated_at_epoch FROM reg_players WHERE id = ? LIMIT 1");
                 $stmtReg = $pdo->prepare("INSERT INTO reg_players
                     (id, owner_uid, name, role, availability, area, phone, remarks, batting_style, bowling_style, age, category, reg_status, team_name, jersey_no, is_captain, is_keeper, photo_base64, reg_payload, updated_at_epoch)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -354,6 +355,20 @@ class SyncController {
                     $rid = trim((string)($rp['id'] ?? ''));
                     if ($rid === '') continue;
 
+                    $rpEpoch = (int)($rp['updatedAtEpoch'] ?? $defaultEpoch);
+                    $stmtCheckRP->execute([$rid]);
+                    $existingRP = $stmtCheckRP->fetch();
+                    if ($existingRP) {
+                        if ($existingRP['owner_uid'] !== $user['uid'] && $user['role'] !== 'admin') {
+                            $errors[] = "Player registration {$rid} skipped: Not owner.";
+                            continue;
+                        }
+                        if ((int)$existingRP['updated_at_epoch'] > $rpEpoch) {
+                            $syncedRegPlayerIds[] = $rid;
+                            continue;
+                        }
+                    }
+
                     $stmtReg->execute([
                         $rid,
                         $user['uid'],
@@ -374,7 +389,7 @@ class SyncController {
                         !empty($rp['isKeeper']) ? 1 : 0,
                         !empty($rp['photoBase64']) ? (string)$rp['photoBase64'] : null,
                         json_encode($rp, JSON_UNESCAPED_UNICODE),
-                        (int)($rp['updatedAtEpoch'] ?? $defaultEpoch),
+                        $rpEpoch,
                     ]);
                     $syncedRegPlayerIds[] = $rid;
                 }
@@ -382,6 +397,7 @@ class SyncController {
 
             // 6. Sync Drafts & Auction Picks
             if (!empty($drafts) && is_array($drafts)) {
+                $stmtCheckD = $pdo->prepare("SELECT owner_uid, updated_at_epoch FROM drafts WHERE id = ? LIMIT 1");
                 $stmtDraft = $pdo->prepare("INSERT INTO drafts
                     (id, tournament_id, owner_uid, name, status, applied_to_teams, draft_payload, updated_at_epoch)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -398,6 +414,20 @@ class SyncController {
                     $did = trim((string)($d['id'] ?? ''));
                     if ($did === '') continue;
 
+                    $dEpoch = (int)($d['updatedAtEpoch'] ?? $defaultEpoch);
+                    $stmtCheckD->execute([$did]);
+                    $existingD = $stmtCheckD->fetch();
+                    if ($existingD) {
+                        if ($existingD['owner_uid'] !== $user['uid'] && $user['role'] !== 'admin') {
+                            $errors[] = "Draft {$did} skipped: Not owner.";
+                            continue;
+                        }
+                        if ((int)$existingD['updated_at_epoch'] > $dEpoch) {
+                            $syncedDraftIds[] = $did;
+                            continue;
+                        }
+                    }
+
                     $stmtDraft->execute([
                         $did,
                         (string)($d['tournamentId'] ?? ''),
@@ -406,7 +436,7 @@ class SyncController {
                         (string)($d['status'] ?? 'active'),
                         !empty($d['appliedToTeams']) ? 1 : 0,
                         json_encode($d, JSON_UNESCAPED_UNICODE),
-                        (int)($d['updatedAtEpoch'] ?? $defaultEpoch),
+                        $dEpoch,
                     ]);
                     $syncedDraftIds[] = $did;
                 }
@@ -414,6 +444,7 @@ class SyncController {
 
             // 7. Sync Manual Career Stat Entries
             if (!empty($manualStats) && is_array($manualStats)) {
+                $stmtCheckMS = $pdo->prepare("SELECT owner_uid, updated_at_epoch FROM manual_stats WHERE id = ? LIMIT 1");
                 $stmtManual = $pdo->prepare("INSERT INTO manual_stats
                     (id, owner_uid, player_id, player_name, match_label, date_iso, runs, balls, fours, sixes, not_out, wickets, runs_conceded, balls_bowled, catches, stumpings, updated_at_epoch)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -439,6 +470,20 @@ class SyncController {
                     $msid = trim((string)($ms['id'] ?? ''));
                     if ($msid === '') continue;
 
+                    $msEpoch = (int)($ms['updatedAtEpoch'] ?? $defaultEpoch);
+                    $stmtCheckMS->execute([$msid]);
+                    $existingMS = $stmtCheckMS->fetch();
+                    if ($existingMS) {
+                        if ($existingMS['owner_uid'] !== $user['uid'] && $user['role'] !== 'admin') {
+                            $errors[] = "Manual stat {$msid} skipped: Not owner.";
+                            continue;
+                        }
+                        if ((int)$existingMS['updated_at_epoch'] > $msEpoch) {
+                            $syncedManualStatIds[] = $msid;
+                            continue;
+                        }
+                    }
+
                     $stmtManual->execute([
                         $msid,
                         $user['uid'],
@@ -456,7 +501,7 @@ class SyncController {
                         (int)($ms['ballsBowled'] ?? 0),
                         (int)($ms['catches'] ?? 0),
                         (int)($ms['stumpings'] ?? 0),
-                        (int)($ms['updatedAtEpoch'] ?? $defaultEpoch),
+                        $msEpoch,
                     ]);
                     $syncedManualStatIds[] = $msid;
                 }
@@ -649,9 +694,14 @@ class SyncController {
             }
         }
 
-        // 4. Matches
-        $stmtMatches = $pdo->prepare("SELECT * FROM matches WHERE creator_id = ? ORDER BY updated_at DESC");
-        $stmtMatches->execute([$user['uid']]);
+        // 4. Matches (matches created by user OR matches belonging to tournaments owned by user)
+        $stmtMatches = $pdo->prepare("
+            SELECT DISTINCT m.* FROM matches m
+            LEFT JOIN tournaments t ON m.tournament_id = t.id
+            WHERE m.creator_id = ? OR t.owner_uid = ?
+            ORDER BY m.updated_at DESC
+        ");
+        $stmtMatches->execute([$user['uid'], $user['uid']]);
         $matchesOut = [];
         foreach ($stmtMatches->fetchAll() as $mr) {
             $decoded = json_decode($mr['match_payload'] ?? '{}', true);

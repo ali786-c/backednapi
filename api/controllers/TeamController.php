@@ -79,28 +79,44 @@ class TeamController {
         // Also check if query matches a deterministic team_code
         $all = $pdo->query("SELECT id FROM teams LIMIT 200")->fetchAll();
         $matchedIds = array_column($teams, 'id');
+        $extraIds = [];
         foreach ($all as $row) {
             if (in_array($row['id'], $matchedIds)) continue;
             $code = teamCodeForId($row['id']);
             if (stripos($code, $q) !== false) {
-                $stmtExtra = $pdo->prepare("SELECT * FROM teams WHERE id = ? LIMIT 1");
-                $stmtExtra->execute([$row['id']]);
-                $t = $stmtExtra->fetch();
-                if ($t) {
-                    $teams[] = $t;
-                    $matchedIds[] = $t['id'];
-                }
+                $extraIds[] = $row['id'];
+            }
+        }
+        if (!empty($extraIds)) {
+            $inPlaceholders = implode(',', array_fill(0, count($extraIds), '?'));
+            $stmtExtra = $pdo->prepare("SELECT * FROM teams WHERE id IN ($inPlaceholders)");
+            $stmtExtra->execute($extraIds);
+            foreach ($stmtExtra->fetchAll() as $t) {
+                $teams[] = $t;
+                $matchedIds[] = $t['id'];
+            }
+        }
+
+        // Bulk load players for all matched teams in a single query (eliminating N+1 loop)
+        $teamIds = array_column($teams, 'id');
+        $playersByTeam = [];
+        if (!empty($teamIds)) {
+            $placeholders = implode(',', array_fill(0, count($teamIds), '?'));
+            $stmtP = $pdo->prepare("SELECT tp.team_id, p.id, p.user_code, p.name, p.is_verified, p.role, tp.jersey_no 
+                FROM team_players tp 
+                JOIN players p ON tp.player_id = p.id 
+                WHERE tp.team_id IN ($placeholders)");
+            $stmtP->execute($teamIds);
+            foreach ($stmtP->fetchAll() as $row) {
+                $tid = $row['team_id'];
+                unset($row['team_id']);
+                $playersByTeam[$tid][] = $row;
             }
         }
 
         foreach ($teams as &$t) {
             $t['team_code'] = teamCodeForId($t['id']);
-            $stmtP = $pdo->prepare("SELECT p.id, p.user_code, p.name, p.is_verified, p.role, tp.jersey_no 
-                FROM team_players tp 
-                JOIN players p ON tp.player_id = p.id 
-                WHERE tp.team_id = ?");
-            $stmtP->execute([$t['id']]);
-            $t['players'] = $stmtP->fetchAll();
+            $t['players'] = $playersByTeam[$t['id']] ?? [];
         }
 
         Response::success($teams);
