@@ -125,9 +125,9 @@ class TeamController {
     public static function create(array $input): void {
         $user = AuthMiddleware::authenticate(true);
         $name = trim($input['name'] ?? '');
-        $shortName = strtoupper(trim($input['short_name'] ?? ''));
+        $shortName = strtoupper(trim($input['shortCode'] ?? $input['short_name'] ?? ''));
         $colorHex = trim($input['color_hex'] ?? '#00261B');
-        $logoBase64 = $input['logo_base64'] ?? null;
+        $logoBase64 = $input['logo'] ?? $input['logo_base64'] ?? null;
         $id = trim($input['id'] ?? '') ?: ('team_' . bin2hex(random_bytes(6)));
 
         if (empty($name)) {
@@ -140,7 +140,11 @@ class TeamController {
         $pdo = Database::getConnection();
         $stmt = $pdo->prepare("INSERT INTO teams (id, name, short_name, color_hex, logo_base64, creator_id) 
             VALUES (?, ?, ?, ?, ?, ?) 
-            ON DUPLICATE KEY UPDATE name = VALUES(name), short_name = VALUES(short_name), color_hex = VALUES(color_hex)");
+            ON DUPLICATE KEY UPDATE
+                name = VALUES(name),
+                short_name = VALUES(short_name),
+                color_hex = VALUES(color_hex),
+                logo_base64 = COALESCE(NULLIF(VALUES(logo_base64), ''), logo_base64)");
         $stmt->execute([$id, $name, $shortName, $colorHex, $logoBase64, $user['uid']]);
 
         // Add squad players if provided

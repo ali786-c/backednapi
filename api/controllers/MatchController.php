@@ -47,6 +47,10 @@ class MatchController {
             'team_b_id' => $row['team_b_id'] ?? '',
             'team_a_name' => $row['team_a_name'] ?? 'Team A',
             'team_b_name' => $row['team_b_name'] ?? 'Team B',
+            'team_a_logo' => $row['team_a_logo'] ?? '',
+            'team_b_logo' => $row['team_b_logo'] ?? '',
+            'team_a_code' => $row['team_a_code'] ?? '',
+            'team_b_code' => $row['team_b_code'] ?? '',
             'match_title' => $row['match_title'] ?? '',
             'overs_limit' => (int)($row['overs_limit'] ?? 20),
             'balls_per_over' => $ballsPerOver,
@@ -106,6 +110,8 @@ class MatchController {
         return [
             'id' => $teamId,
             'name' => $tRow['name'] ?? $fallbackName,
+            'logo' => $tRow['logo_base64'] ?? '',
+            'shortCode' => $tRow['short_name'] ?? '',
             'players' => $squad,
         ];
     }
@@ -115,16 +121,30 @@ class MatchController {
         $pdo = Database::getConnection();
         $limit = min(30, max(5, (int)($_GET['limit'] ?? 15)));
 
-        $stmtLive = $pdo->prepare("SELECT m.* FROM matches m 
+        $stmtLive = $pdo->prepare("SELECT m.*,
+                COALESCE(ta.logo_base64, '') AS team_a_logo,
+                COALESCE(ta.short_name, '') AS team_a_code,
+                COALESCE(tb.logo_base64, '') AS team_b_logo,
+                COALESCE(tb.short_name, '') AS team_b_code
+            FROM matches m 
             LEFT JOIN tournaments t ON m.tournament_id = t.id 
+            LEFT JOIN teams ta ON m.team_a_id = ta.id
+            LEFT JOIN teams tb ON m.team_b_id = tb.id
             WHERE m.status = 'live' 
             AND (m.tournament_id IS NULL OR m.tournament_id = '' OR t.id IS NOT NULL)
             ORDER BY m.updated_at_epoch DESC, m.updated_at DESC LIMIT ?");
         $stmtLive->execute([$limit]);
         $live = array_map([self::class, 'summarizeMatchRow'], $stmtLive->fetchAll());
 
-        $stmtRecent = $pdo->prepare("SELECT m.* FROM matches m 
+        $stmtRecent = $pdo->prepare("SELECT m.*,
+                COALESCE(ta.logo_base64, '') AS team_a_logo,
+                COALESCE(ta.short_name, '') AS team_a_code,
+                COALESCE(tb.logo_base64, '') AS team_b_logo,
+                COALESCE(tb.short_name, '') AS team_b_code
+            FROM matches m 
             LEFT JOIN tournaments t ON m.tournament_id = t.id 
+            LEFT JOIN teams ta ON m.team_a_id = ta.id
+            LEFT JOIN teams tb ON m.team_b_id = tb.id
             WHERE m.status IN ('completed', 'noResult') 
             AND (m.tournament_id IS NULL OR m.tournament_id = '' OR t.id IS NOT NULL)
             ORDER BY m.updated_at_epoch DESC, m.updated_at DESC LIMIT ?");
@@ -147,8 +167,15 @@ class MatchController {
     public static function listLive(): void {
         TournamentController::purgeOrphanMatches();
         $pdo = Database::getConnection();
-        $stmt = $pdo->query("SELECT m.* FROM matches m 
+        $stmt = $pdo->query("SELECT m.*,
+                COALESCE(ta.logo_base64, '') AS team_a_logo,
+                COALESCE(ta.short_name, '') AS team_a_code,
+                COALESCE(tb.logo_base64, '') AS team_b_logo,
+                COALESCE(tb.short_name, '') AS team_b_code
+            FROM matches m 
             LEFT JOIN tournaments t ON m.tournament_id = t.id 
+            LEFT JOIN teams ta ON m.team_a_id = ta.id
+            LEFT JOIN teams tb ON m.team_b_id = tb.id
             WHERE m.status = 'live' 
             AND (m.tournament_id IS NULL OR m.tournament_id = '' OR t.id IS NOT NULL)
             ORDER BY m.updated_at_epoch DESC, m.updated_at DESC LIMIT 50");
@@ -164,15 +191,29 @@ class MatchController {
         $limit = min(100, max(10, (int)($_GET['limit'] ?? 30)));
 
         if ($status) {
-            $stmt = $pdo->prepare("SELECT m.* FROM matches m 
+            $stmt = $pdo->prepare("SELECT m.*,
+                    COALESCE(ta.logo_base64, '') AS team_a_logo,
+                    COALESCE(ta.short_name, '') AS team_a_code,
+                    COALESCE(tb.logo_base64, '') AS team_b_logo,
+                    COALESCE(tb.short_name, '') AS team_b_code
+                FROM matches m 
                 LEFT JOIN tournaments t ON m.tournament_id = t.id 
+                LEFT JOIN teams ta ON m.team_a_id = ta.id
+                LEFT JOIN teams tb ON m.team_b_id = tb.id
                 WHERE m.status = ? 
                 AND (m.tournament_id IS NULL OR m.tournament_id = '' OR t.id IS NOT NULL)
                 ORDER BY m.updated_at_epoch DESC, m.updated_at DESC LIMIT ?");
             $stmt->execute([$status, $limit]);
         } else {
-            $stmt = $pdo->prepare("SELECT m.* FROM matches m 
+            $stmt = $pdo->prepare("SELECT m.*,
+                    COALESCE(ta.logo_base64, '') AS team_a_logo,
+                    COALESCE(ta.short_name, '') AS team_a_code,
+                    COALESCE(tb.logo_base64, '') AS team_b_logo,
+                    COALESCE(tb.short_name, '') AS team_b_code
+                FROM matches m 
                 LEFT JOIN tournaments t ON m.tournament_id = t.id 
+                LEFT JOIN teams ta ON m.team_a_id = ta.id
+                LEFT JOIN teams tb ON m.team_b_id = tb.id
                 WHERE (m.tournament_id IS NULL OR m.tournament_id = '' OR t.id IS NOT NULL)
                 ORDER BY m.updated_at_epoch DESC, m.updated_at DESC LIMIT ?");
             $stmt->execute([$limit]);

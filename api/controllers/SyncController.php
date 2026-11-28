@@ -136,9 +136,11 @@ class SyncController {
                     if ($tid === '') continue;
 
                     $tName = trim((string)($t['name'] ?? 'Team'));
-                    $tShort = trim((string)($t['shortName'] ?? strtoupper(substr($tName, 0, 3))));
+                    $tShort = trim((string)($t['shortCode'] ?? $t['shortName'] ?? strtoupper(substr($tName, 0, 3))));
                     $tColor = (string)($t['color'] ?? '#00261B');
-                    $tLogo = !empty($t['logoBase64']) ? (string)$t['logoBase64'] : null;
+                    $tLogo = !empty($t['logo'])
+                        ? (string)$t['logo']
+                        : (!empty($t['logoBase64']) ? (string)$t['logoBase64'] : null);
                     $epoch = (int)($t['updatedAtEpoch'] ?? $defaultEpoch);
                     $tPayload = json_encode($t, JSON_UNESCAPED_UNICODE);
 
@@ -676,6 +678,8 @@ class SyncController {
             $teamsOut[] = [
                 'id' => $tRow['id'],
                 'name' => $tRow['name'],
+                'logo' => $tRow['logo_base64'] ?? '',
+                'shortCode' => $tRow['short_name'] ?? '',
                 'players' => $squad,
             ];
         }
