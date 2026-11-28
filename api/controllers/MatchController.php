@@ -512,6 +512,30 @@ class MatchController {
             ]);
         }
 
+        // Upsert teams if included in live-push so spectators immediately see team logos & codes
+        if (!empty($input['teams']) && is_array($input['teams'])) {
+            $stmtUpsertTeam = $pdo->prepare("INSERT INTO teams
+                (id, name, short_name, color_hex, logo_base64, creator_id, team_payload, updated_at_epoch)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON DUPLICATE KEY UPDATE
+                    name = VALUES(name),
+                    short_name = COALESCE(NULLIF(VALUES(short_name), ''), short_name),
+                    logo_base64 = COALESCE(NULLIF(VALUES(logo_base64), ''), logo_base64),
+                    team_payload = VALUES(team_payload),
+                    updated_at_epoch = GREATEST(updated_at_epoch, VALUES(updated_at_epoch))");
+            foreach ($input['teams'] as $tItem) {
+                if (!is_array($tItem)) continue;
+                $tid = trim((string)($tItem['id'] ?? ''));
+                if ($tid === '') continue;
+                $tName = trim((string)($tItem['name'] ?? 'Team'));
+                $tShort = trim((string)($tItem['shortCode'] ?? $tItem['shortName'] ?? strtoupper(substr($tName, 0, 3))));
+                $tColor = (string)($tItem['color'] ?? '#00261B');
+                $tLogo = !empty($tItem['logo']) ? (string)$tItem['logo'] : (!empty($tItem['logoBase64']) ? (string)$tItem['logoBase64'] : null);
+                $tPayload = json_encode($tItem, JSON_UNESCAPED_UNICODE);
+                $stmtUpsertTeam->execute([$tid, $tName, $tShort, $tColor, $tLogo, $user['uid'], $tPayload, $epoch]);
+            }
+        }
+
         Response::success([
             'id' => $id,
             'status' => $status,
