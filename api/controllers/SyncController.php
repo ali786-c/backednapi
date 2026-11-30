@@ -287,6 +287,7 @@ class SyncController {
                         name = VALUES(name), 
                         venue = VALUES(venue),
                         logo_base64 = COALESCE(NULLIF(VALUES(logo_base64), ''), logo_base64),
+                        format = VALUES(format),
                         overs_limit = VALUES(overs_limit),
                         status = VALUES(status),
                         is_published = VALUES(is_published),
@@ -317,7 +318,9 @@ class SyncController {
                     $tLogo = !empty($t['logoBase64']) ? (string)$t['logoBase64'] : null;
                     $tFormat = (string)($t['format'] ?? 'Round Robin');
                     $tOvers = (int)($t['oversLimit'] ?? 8);
-                    $tStatus = !empty($t['qualificationFinalized']) ? 'completed' : 'ongoing';
+                    $tStatus = (($t['status'] ?? '') === 'completed' || !empty($t['qualificationFinalized']))
+                        ? 'completed'
+                        : 'ongoing';
                     $tPub = !empty($t['published']) ? 1 : 0;
                     $tPayload = json_encode($t, JSON_UNESCAPED_UNICODE);
 
