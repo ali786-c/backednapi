@@ -67,7 +67,7 @@ class TournamentController {
         $payload = json_decode($tournament['tournament_payload'] ?? '{}', true) ?: [];
 
         // Fetch matches belonging to this tournament
-        $stmtM = $pdo->prepare("SELECT id, title, format, status, match_payload, updated_at FROM matches WHERE tournament_id = ? ORDER BY updated_at DESC");
+        $stmtM = $pdo->prepare("SELECT id, match_title, stage, overs_limit, status, match_payload, updated_at FROM matches WHERE tournament_id = ? ORDER BY updated_at DESC");
         $stmtM->execute([$id]);
         $matchesOut = [];
         $teamIds = [];
@@ -101,8 +101,9 @@ class TournamentController {
             }
             $matchesOut[] = [
                 'id' => $mRow['id'],
-                'title' => $mRow['title'],
-                'format' => $mRow['format'],
+                'match_title' => $mRow['match_title'],
+                'stage' => $mRow['stage'],
+                'overs_limit' => (int)$mRow['overs_limit'],
                 'status' => $mRow['status'],
                 'payload' => $mPayload,
                 'updated_at' => $mRow['updated_at'],
@@ -114,14 +115,13 @@ class TournamentController {
         $teamIdList = array_keys($teamIds);
         if (!empty($teamIdList)) {
             $ph = implode(',', array_fill(0, count($teamIdList), '?'));
-            $stmtT = $pdo->prepare("SELECT id, name, short_name, city, logo_base64, team_payload, updated_at FROM teams WHERE id IN ($ph)");
+            $stmtT = $pdo->prepare("SELECT id, name, short_name, logo_base64, team_payload, updated_at FROM teams WHERE id IN ($ph)");
             $stmtT->execute($teamIdList);
             foreach ($stmtT->fetchAll() as $tRow) {
                 $teamsOut[] = [
                     'id' => $tRow['id'],
                     'name' => $tRow['name'],
                     'short_name' => $tRow['short_name'],
-                    'city' => $tRow['city'],
                     'logo_base64' => $tRow['logo_base64'],
                     'payload' => json_decode($tRow['team_payload'] ?? '{}', true) ?: [],
                     'updated_at' => $tRow['updated_at'],
@@ -155,16 +155,29 @@ class TournamentController {
         }
 
         $pdo = Database::getConnection();
-        $stmt = $pdo->prepare("SELECT owner_uid FROM tournaments WHERE id = ? LIMIT 1");
+        $stmt = $pdo->prepare("SELECT owner_uid, tournament_payload FROM tournaments WHERE id = ? LIMIT 1");
         $stmt->execute([$id]);
         $t = $stmt->fetch();
 
-        if ($t && $t['owner_uid'] !== $user['uid'] && $user['role'] !== 'admin') {
+        if (!$t) {
+            Response::notFound('Tournament not found');
+        }
+
+        if ($t['owner_uid'] !== $user['uid'] && ($user['role'] ?? '') !== 'admin') {
             Response::forbidden('Only the tournament owner can publish or unpublish.');
         }
 
-        $update = $pdo->prepare("UPDATE tournaments SET is_published = ? WHERE id = ?");
-        $update->execute([$isPublished, $id]);
+        $payload = json_decode($t['tournament_payload'] ?? '{}', true);
+        if (is_array($payload)) {
+            $payload['published'] = (bool)$isPublished;
+            $nowEpoch = (int)round(microtime(true) * 1000);
+            $payload['updatedAtEpoch'] = $nowEpoch;
+            $update = $pdo->prepare("UPDATE tournaments SET is_published = ?, tournament_payload = ?, updated_at_epoch = GREATEST(updated_at_epoch, ?) WHERE id = ?");
+            $update->execute([$isPublished, json_encode($payload, JSON_UNESCAPED_UNICODE), $nowEpoch, $id]);
+        } else {
+            $update = $pdo->prepare("UPDATE tournaments SET is_published = ? WHERE id = ?");
+            $update->execute([$isPublished, $id]);
+        }
 
         Response::success(['id' => $id, 'is_published' => (bool)$isPublished], 'Publishing status updated');
     }
@@ -213,10 +226,10 @@ class TournamentController {
             $deletedMatchesCount = $delMatches->rowCount();
 
             // 3b. Cascade delete drafts and insert draft tombstones
-            $stmtD = $pdo->prepare("SELECT id, creator_id FROM drafts WHERE tournament_id = ?");
+            $stmtD = $pdo->prepare("SELECT id, owner_uid FROM drafts WHERE tournament_id = ?");
             $stmtD->execute([$id]);
             foreach ($stmtD->fetchAll() as $dRow) {
-                $dOwner = $dRow['creator_id'] ?? $user['uid'];
+                $dOwner = $dRow['owner_uid'] ?? $user['uid'];
                 $docIdD = $dOwner . '|draft__' . $dRow['id'];
                 $stmtTomb->execute([$docIdD, 'draft', $dRow['id'], $dOwner, $nowEpoch, 'server']);
             }

@@ -108,6 +108,7 @@ class SyncController {
 
             // 2. Sync Teams & Full Squad Links (team_players)
             if (!empty($teams) && is_array($teams)) {
+                $stmtCheckTeam = $pdo->prepare("SELECT creator_id, updated_at_epoch FROM teams WHERE id = ? LIMIT 1");
                 $stmtTeam = $pdo->prepare("INSERT INTO teams 
                     (id, name, short_name, color_hex, logo_base64, creator_id, team_payload, updated_at_epoch)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -135,13 +136,27 @@ class SyncController {
                     $tid = trim((string)($t['id'] ?? ''));
                     if ($tid === '') continue;
 
+                    $epoch = (int)($t['updatedAtEpoch'] ?? $defaultEpoch);
+                    $stmtCheckTeam->execute([$tid]);
+                    $existingTeam = $stmtCheckTeam->fetch();
+                    if ($existingTeam) {
+                        if ($existingTeam['creator_id'] !== $user['uid'] && ($user['role'] ?? '') !== 'admin') {
+                            // Remote team referenced by a tournament/match: do not overwrite another creator's team
+                            $syncedTeamIds[] = $tid;
+                            continue;
+                        }
+                        if ((int)$existingTeam['updated_at_epoch'] > $epoch) {
+                            $syncedTeamIds[] = $tid;
+                            continue;
+                        }
+                    }
+
                     $tName = trim((string)($t['name'] ?? 'Team'));
                     $tShort = trim((string)($t['shortCode'] ?? $t['shortName'] ?? strtoupper(substr($tName, 0, 3))));
                     $tColor = (string)($t['color'] ?? '#00261B');
                     $tLogo = !empty($t['logo'])
                         ? (string)$t['logo']
                         : (!empty($t['logoBase64']) ? (string)$t['logoBase64'] : null);
-                    $epoch = (int)($t['updatedAtEpoch'] ?? $defaultEpoch);
                     $tPayload = json_encode($t, JSON_UNESCAPED_UNICODE);
 
                     $stmtTeam->execute([$tid, $tName, $tShort, $tColor, $tLogo, $user['uid'], $tPayload, $epoch]);
@@ -556,7 +571,14 @@ class SyncController {
                         $stmtCheckTeam = $pdo->prepare("SELECT creator_id FROM teams WHERE id = ? LIMIT 1");
                         $stmtCheckTeam->execute([$eid]);
                         $teamRow = $stmtCheckTeam->fetch();
-                        if ($teamRow && $teamRow['creator_id'] !== $user['uid'] && $user['role'] !== 'admin') {
+                        if ($teamRow && $teamRow['creator_id'] !== $user['uid'] && ($user['role'] ?? '') !== 'admin') {
+                            continue;
+                        }
+                    } elseif ($kind === 'draft') {
+                        $stmtCheckDraft = $pdo->prepare("SELECT owner_uid FROM drafts WHERE id = ? LIMIT 1");
+                        $stmtCheckDraft->execute([$eid]);
+                        $draftRow = $stmtCheckDraft->fetch();
+                        if ($draftRow && $draftRow['owner_uid'] !== $user['uid'] && ($user['role'] ?? '') !== 'admin') {
                             continue;
                         }
                     }
@@ -566,10 +588,13 @@ class SyncController {
 
                     if ($kind === 'match') {
                         $pdo->prepare("DELETE FROM matches WHERE id = ? AND (creator_id = ? OR ? = 'admin' OR tournament_id IN (SELECT id FROM tournaments WHERE owner_uid = ?)) AND updated_at_epoch <= ?")
-                            ->execute([$eid, $user['uid'], $user['role'], $user['uid'], $deletedAt]);
+                            ->execute([$eid, $user['uid'], $user['role'] ?? '', $user['uid'], $deletedAt]);
                     } elseif ($kind === 'team') {
                         $pdo->prepare("DELETE FROM teams WHERE id = ? AND (creator_id = ? OR ? = 'admin') AND updated_at_epoch <= ?")
-                            ->execute([$eid, $user['uid'], $user['role'], $deletedAt]);
+                            ->execute([$eid, $user['uid'], $user['role'] ?? '', $deletedAt]);
+                    } elseif ($kind === 'draft') {
+                        $pdo->prepare("DELETE FROM drafts WHERE id = ? AND (owner_uid = ? OR ? = 'admin') AND updated_at_epoch <= ?")
+                            ->execute([$eid, $user['uid'], $user['role'] ?? '', $deletedAt]);
                     } elseif ($kind === 'tournament') {
                         // Cascade delete only if user owns the tournament (or is admin) and tombstone is newer/equal
                         $stmtCheckT = $pdo->prepare("SELECT owner_uid, updated_at_epoch FROM tournaments WHERE id = ? LIMIT 1");
