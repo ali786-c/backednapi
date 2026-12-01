@@ -17,12 +17,13 @@ class TournamentController {
         if (!empty($q)) {
             $stmt = $pdo->prepare("SELECT id, name, owner_uid, venue, format, status, is_published, tournament_payload, updated_at 
                 FROM tournaments 
-                WHERE name LIKE ? OR venue LIKE ? OR id LIKE ?
+                WHERE is_published = 1 AND (name LIKE ? OR venue LIKE ? OR id LIKE ?)
                 ORDER BY updated_at DESC LIMIT ?");
             $stmt->execute(['%' . $q . '%', '%' . $q . '%', '%' . $q . '%', $limit]);
         } else {
             $stmt = $pdo->prepare("SELECT id, name, owner_uid, venue, format, status, is_published, tournament_payload, updated_at 
                 FROM tournaments 
+                WHERE is_published = 1
                 ORDER BY updated_at DESC LIMIT ?");
             $stmt->execute([$limit]);
         }
@@ -56,7 +57,77 @@ class TournamentController {
             Response::notFound('Tournament not found');
         }
 
-        $payload = json_decode($tournament['tournament_payload'] ?? '{}', true);
+        if (empty($tournament['is_published'])) {
+            $authUser = AuthMiddleware::authenticate(false);
+            if (!$authUser || ($authUser['uid'] !== $tournament['owner_uid'] && ($authUser['role'] ?? '') !== 'admin')) {
+                Response::forbidden('This tournament is private.');
+            }
+        }
+
+        $payload = json_decode($tournament['tournament_payload'] ?? '{}', true) ?: [];
+
+        // Fetch matches belonging to this tournament
+        $stmtM = $pdo->prepare("SELECT id, title, format, status, match_payload, updated_at FROM matches WHERE tournament_id = ? ORDER BY updated_at DESC");
+        $stmtM->execute([$id]);
+        $matchesOut = [];
+        $teamIds = [];
+
+        if (is_array($payload['teamIds'] ?? null)) {
+            foreach ($payload['teamIds'] as $tid) {
+                if (is_string($tid) && $tid !== '') {
+                    $teamIds[$tid] = true;
+                }
+            }
+        }
+        if (is_array($payload['groups'] ?? null)) {
+            foreach ($payload['groups'] as $g) {
+                if (is_array($g['teamIds'] ?? null)) {
+                    foreach ($g['teamIds'] as $tid) {
+                        if (is_string($tid) && $tid !== '') {
+                            $teamIds[$tid] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach ($stmtM->fetchAll() as $mRow) {
+            $mPayload = json_decode($mRow['match_payload'] ?? '{}', true) ?: [];
+            if (!empty($mPayload['teamAId']) && is_string($mPayload['teamAId'])) {
+                $teamIds[$mPayload['teamAId']] = true;
+            }
+            if (!empty($mPayload['teamBId']) && is_string($mPayload['teamBId'])) {
+                $teamIds[$mPayload['teamBId']] = true;
+            }
+            $matchesOut[] = [
+                'id' => $mRow['id'],
+                'title' => $mRow['title'],
+                'format' => $mRow['format'],
+                'status' => $mRow['status'],
+                'payload' => $mPayload,
+                'updated_at' => $mRow['updated_at'],
+            ];
+        }
+
+        // Fetch referenced teams
+        $teamsOut = [];
+        $teamIdList = array_keys($teamIds);
+        if (!empty($teamIdList)) {
+            $ph = implode(',', array_fill(0, count($teamIdList), '?'));
+            $stmtT = $pdo->prepare("SELECT id, name, short_name, city, logo_base64, team_payload, updated_at FROM teams WHERE id IN ($ph)");
+            $stmtT->execute($teamIdList);
+            foreach ($stmtT->fetchAll() as $tRow) {
+                $teamsOut[] = [
+                    'id' => $tRow['id'],
+                    'name' => $tRow['name'],
+                    'short_name' => $tRow['short_name'],
+                    'city' => $tRow['city'],
+                    'logo_base64' => $tRow['logo_base64'],
+                    'payload' => json_decode($tRow['team_payload'] ?? '{}', true) ?: [],
+                    'updated_at' => $tRow['updated_at'],
+                ];
+            }
+        }
 
         Response::success([
             'id' => $tournament['id'],
@@ -68,6 +139,8 @@ class TournamentController {
             'is_published' => (bool)$tournament['is_published'],
             'logo_base64' => $tournament['logo_base64'],
             'payload' => $payload,
+            'matches' => $matchesOut,
+            'teams' => $teamsOut,
             'updated_at' => $tournament['updated_at']
         ]);
     }
@@ -138,6 +211,16 @@ class TournamentController {
             $delMatches = $pdo->prepare("DELETE FROM matches WHERE tournament_id = ?");
             $delMatches->execute([$id]);
             $deletedMatchesCount = $delMatches->rowCount();
+
+            // 3b. Cascade delete drafts and insert draft tombstones
+            $stmtD = $pdo->prepare("SELECT id, creator_id FROM drafts WHERE tournament_id = ?");
+            $stmtD->execute([$id]);
+            foreach ($stmtD->fetchAll() as $dRow) {
+                $dOwner = $dRow['creator_id'] ?? $user['uid'];
+                $docIdD = $dOwner . '|draft__' . $dRow['id'];
+                $stmtTomb->execute([$docIdD, 'draft', $dRow['id'], $dOwner, $nowEpoch, 'server']);
+            }
+            $pdo->prepare("DELETE FROM drafts WHERE tournament_id = ?")->execute([$id]);
 
             // 4. Insert tournament tombstone
             $docIdT = $user['uid'] . '|tournament__' . $id;

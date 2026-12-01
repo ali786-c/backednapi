@@ -228,7 +228,7 @@ class SyncController {
                             if (!empty($tournaments) && is_array($tournaments)) {
                                 foreach ($tournaments as $tb) {
                                     if (is_array($tb) && ($tb['id'] ?? '') === $tournId) {
-                                        $tbOwner = $tb['ownerUid'] ?? $tb['owner_uid'] ?? $user['uid'];
+                                        $tbOwner = $tb['creatorId'] ?? $tb['ownerUid'] ?? $tb['owner_uid'] ?? $user['uid'];
                                         if ($tbOwner === $user['uid'] || $user['role'] === 'admin') {
                                             $foundInBatch = true;
                                         }
@@ -571,12 +571,13 @@ class SyncController {
                         $pdo->prepare("DELETE FROM teams WHERE id = ? AND (creator_id = ? OR ? = 'admin') AND updated_at_epoch <= ?")
                             ->execute([$eid, $user['uid'], $user['role'], $deletedAt]);
                     } elseif ($kind === 'tournament') {
-                        // Cascade delete only if user owns the tournament (or is admin)
-                        $stmtCheckT = $pdo->prepare("SELECT owner_uid FROM tournaments WHERE id = ? LIMIT 1");
+                        // Cascade delete only if user owns the tournament (or is admin) and tombstone is newer/equal
+                        $stmtCheckT = $pdo->prepare("SELECT owner_uid, updated_at_epoch FROM tournaments WHERE id = ? LIMIT 1");
                         $stmtCheckT->execute([$eid]);
                         $tRow = $stmtCheckT->fetch();
-                        if ($tRow && ($tRow['owner_uid'] === $user['uid'] || $user['role'] === 'admin')) {
+                        if ($tRow && ($tRow['owner_uid'] === $user['uid'] || ($user['role'] ?? '') === 'admin') && (int)$tRow['updated_at_epoch'] <= $deletedAt) {
                             $pdo->prepare("DELETE FROM matches WHERE tournament_id = ?")->execute([$eid]);
+                            $pdo->prepare("DELETE FROM drafts WHERE tournament_id = ?")->execute([$eid]);
                             $pdo->prepare("DELETE FROM tournaments WHERE id = ? AND updated_at_epoch <= ?")->execute([$eid, $deletedAt]);
                         }
                     } elseif ($kind === 'regPlayer') {
@@ -642,9 +643,71 @@ class SyncController {
             'isSynced' => true,
         ];
 
-        // 2. Teams (with full squad players)
-        $stmtT = $pdo->prepare("SELECT * FROM teams WHERE creator_id = ? ORDER BY name ASC");
-        $stmtT->execute([$user['uid']]);
+        // 2. Tournaments (queried before teams so referenced remote teams can be pulled too)
+        $stmtTourns = $pdo->prepare("SELECT * FROM tournaments WHERE owner_uid = ? ORDER BY updated_at DESC");
+        $stmtTourns->execute([$user['uid']]);
+        $tournamentsOut = [];
+        $refTeamIds = [];
+        foreach ($stmtTourns->fetchAll() as $tr) {
+            $decoded = json_decode($tr['tournament_payload'] ?? '{}', true);
+            if (is_array($decoded) && !empty($decoded['id'])) {
+                if (empty($decoded['creatorId'])) {
+                    $decoded['creatorId'] = $tr['owner_uid'];
+                }
+                if (is_array($decoded['teamIds'] ?? null)) {
+                    foreach ($decoded['teamIds'] as $tid) {
+                        if (is_string($tid) && $tid !== '') {
+                            $refTeamIds[$tid] = true;
+                        }
+                    }
+                }
+                if (is_array($decoded['groups'] ?? null)) {
+                    foreach ($decoded['groups'] as $g) {
+                        if (is_array($g['teamIds'] ?? null)) {
+                            foreach ($g['teamIds'] as $tid) {
+                                if (is_string($tid) && $tid !== '') {
+                                    $refTeamIds[$tid] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                $tournamentsOut[] = $decoded;
+            }
+        }
+
+        // 3. Matches (matches created by user OR matches belonging to tournaments owned by user)
+        $stmtMatches = $pdo->prepare("
+            SELECT DISTINCT m.* FROM matches m
+            LEFT JOIN tournaments t ON m.tournament_id = t.id
+            WHERE m.creator_id = ? OR t.owner_uid = ?
+            ORDER BY m.updated_at DESC
+        ");
+        $stmtMatches->execute([$user['uid'], $user['uid']]);
+        $matchesOut = [];
+        foreach ($stmtMatches->fetchAll() as $mr) {
+            $decoded = json_decode($mr['match_payload'] ?? '{}', true);
+            if (is_array($decoded) && !empty($decoded['id'])) {
+                if (!empty($decoded['teamAId']) && is_string($decoded['teamAId'])) {
+                    $refTeamIds[$decoded['teamAId']] = true;
+                }
+                if (!empty($decoded['teamBId']) && is_string($decoded['teamBId'])) {
+                    $refTeamIds[$decoded['teamBId']] = true;
+                }
+                $matchesOut[] = $decoded;
+            }
+        }
+
+        // 4. Teams (owned by user OR referenced by user's tournaments/matches, with full squad players)
+        $refTeamIdList = array_keys($refTeamIds);
+        if (!empty($refTeamIdList)) {
+            $ph = implode(',', array_fill(0, count($refTeamIdList), '?'));
+            $stmtT = $pdo->prepare("SELECT * FROM teams WHERE creator_id = ? OR id IN ($ph) ORDER BY name ASC");
+            $stmtT->execute(array_merge([$user['uid']], $refTeamIdList));
+        } else {
+            $stmtT = $pdo->prepare("SELECT * FROM teams WHERE creator_id = ? ORDER BY name ASC");
+            $stmtT->execute([$user['uid']]);
+        }
         $teamsOut = [];
         foreach ($stmtT->fetchAll() as $tRow) {
             if (!empty($tRow['team_payload'])) {
@@ -685,36 +748,6 @@ class SyncController {
                 'shortCode' => $tRow['short_name'] ?? '',
                 'players' => $squad,
             ];
-        }
-
-        // 3. Tournaments
-        $stmtTourns = $pdo->prepare("SELECT * FROM tournaments WHERE owner_uid = ? ORDER BY updated_at DESC");
-        $stmtTourns->execute([$user['uid']]);
-        $tournamentsOut = [];
-        foreach ($stmtTourns->fetchAll() as $tr) {
-            $decoded = json_decode($tr['tournament_payload'] ?? '{}', true);
-            if (is_array($decoded) && !empty($decoded['id'])) {
-                if (empty($decoded['creatorId'])) {
-                    $decoded['creatorId'] = $tr['owner_uid'];
-                }
-                $tournamentsOut[] = $decoded;
-            }
-        }
-
-        // 4. Matches (matches created by user OR matches belonging to tournaments owned by user)
-        $stmtMatches = $pdo->prepare("
-            SELECT DISTINCT m.* FROM matches m
-            LEFT JOIN tournaments t ON m.tournament_id = t.id
-            WHERE m.creator_id = ? OR t.owner_uid = ?
-            ORDER BY m.updated_at DESC
-        ");
-        $stmtMatches->execute([$user['uid'], $user['uid']]);
-        $matchesOut = [];
-        foreach ($stmtMatches->fetchAll() as $mr) {
-            $decoded = json_decode($mr['match_payload'] ?? '{}', true);
-            if (is_array($decoded) && !empty($decoded['id'])) {
-                $matchesOut[] = $decoded;
-            }
         }
 
         // 5. RegPlayers
